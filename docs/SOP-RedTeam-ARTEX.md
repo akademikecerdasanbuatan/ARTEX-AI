@@ -206,7 +206,7 @@ ARTEX_TARGET_USER_AGENT=REDTEAM-VAPT-<kode-engagement>
 | Langkah | Aksi |
 |---|---|
 | 7.1 | Buka **Findings**. Periksa setiap temuan: POE level, status verifikasi, dan catatan. |
-| 7.2 | Pastикан temuan prioritas berstatus **`verified`** — yaitu memiliki proof/response terikat + kutipan bukti verbatim (body gzip/deflate didekode sebelum pengecekan). |
+| 7.2 | Pastikan temuan prioritas berstatus **`verified`** — yaitu memiliki proof/response terikat + kutipan bukti verbatim (body gzip/deflate didekode sebelum pengecekan). |
 | 7.3 | Gunakan **Traffic replay** untuk memutar ulang request terekam (method/URL/header/body) dan konfirmasi reproduktibilitas. |
 | 7.4 | Jalankan **Vulnerability retest loop** (agent `retester`) dengan kondisi/versi tertentu bila perlu; status `Still reproducible / Fixed / Cannot confirm` terekam, bukti asli dipertahankan. |
 | 7.5 | Lakukan **bulk status update** pada tabel findings untuk merapikan triase. |
@@ -253,15 +253,60 @@ ARTEX_TARGET_USER_AGENT=REDTEAM-VAPT-<kode-engagement>
 
 ---
 
-## 8. Checklist Ringkas (Cetak & Centang per Engagement)
+## 8. Mitigasi Keamanan & Hardening Instans ARTEX
+
+> **Kapan dipakai.** Terapkan bagian ini saat **menyiapkan instans** (langkah 8.1–8.9 memperkuat Fase 1–2) dan **wajib dijalankan penuh** apabila ada **indikasi instans ARTEX pernah diakses pihak tidak berwenang** (8.10–8.14). Instans ARTEX menyimpan kredensial LLM, kredensial & lalu lintas target yang sangat sensitif — kompromi terhadap instans dapat mengekspos data pihak yang diuji.
+>
+> **Catatan verifikasi versi/CVE (PENTING).** Nomor CVE dan versi perbaikan spesifik **harus diverifikasi langsung ke [GitHub Security Advisory resmi ARTEX](https://github.com/BaaRai/ARTEX/security/advisories)** sebelum dikutip dalam dokumen resmi instansi. Checkout kode yang menjadi dasar SOP ini tidak memuat nomor CVE tersebut dan riwayat rilisnya baru sampai `0.5.1`. **Jangan mencantumkan nomor CVE/versi yang belum dikonfirmasi** sebagai fakta — gunakan prinsip "selalu ke release line resmi terbaru".
+
+### 8.1 Pembaruan & Manajemen Versi
+
+| Langkah | Aksi |
+|---|---|
+| 8.1 | **Upgrade ke release line resmi terbaru.** Kebijakan keamanan ARTEX hanya menambal *release line* terbaru; versi lama tidak menerima perbaikan. Verifikasi daftar CVE yang diperbaiki + versi aman ke Security Advisory resmi, lalu pasang versi tersebut (atau yang lebih baru). **Jangan** menjalankan build dari commit sembarang/`main` untuk produksi. |
+| 8.1a | Setelah upgrade, **konfirmasi seluruh instans benar-benar berjalan pada versi yang ditambal** (cek `GET /api/health` dengan token → field `version`, dan banner update bila `ARTEX_UPDATE_CHECK=1`). Jangan asumsikan container lama sudah tergantikan. |
+
+### 8.2 Pengerasan Deployment (saat setup — perkuat Fase 1–2)
+
+| Langkah | Aksi | Dasar di ARTEX |
+|---|---|---|
+| 8.2 | **Selesaikan inisialisasi sebelum terekspos jaringan.** Buat akun admin + kata sandi saat instans masih host-local (`127.0.0.1`), agar klaim pertama (`/setup`, setup token) tidak dapat direbut pihak lain. | Setup token 128-bit, `POST /api/auth/init` |
+| 8.3 | **Kata sandi admin kuat & panjang** (min. 12 karakter — divalidasi ARTEX; gunakan jauh lebih panjang). **Rate limiting login sudah bawaan** (10 percobaan/menit/IP); di belakang reverse proxy **wajib** set `ARTEX_TRUSTED_PROXIES` agar atribusi IP benar. Tambahkan perlindungan tambahan di WAF/reverse proxy. **MFA tidak tersedia secara bawaan** → terapkan MFA/SSO di lapis reverse proxy atau Identity Provider di depan ARTEX. | Password min 12, login rate limit, `ARTEX_TRUSTED_PROXIES` |
+| 8.4 | **Jalankan dengan hak akses minimal.** Pakai container terisolasi dengan `no-new-privileges` (sudah di `docker-compose.yml`); subproses agent sudah drop privilege ke uid/gid tak-berhak (`-exec-uid`/`-exec-gid`, default 10001). Batasi direktori yang dapat ditulis. **Risiko residual penulisan via symlink oleh proses root tetap ada** → isolasi host mengurangi dampaknya. | Agent Process Isolation (`SECURITY.md`) |
+| 8.5 | **Batasi akses jaringan masuk.** Jangan ekspos ARTEX ke internet; tempatkan di balik jaringan internal/VPN tepercaya; batasi akses ke antarmuka API & manajemen. Pertahankan bind default `127.0.0.1`. | Bind default loopback |
+| 8.6 | **Egress filtering (defense-in-depth).** Blokir akses keluar ARTEX ke loopback, link-local, jaringan internal yang tidak perlu, dan endpoint metadata cloud (`169.254.169.254`); aktifkan **IMDSv2** untuk meredam SSRF & DNS rebinding. *Catatan:* endpoint `POST /api/llm/models` **sudah** memblokir host privat/metadata di lapis aplikasi (termasuk saat redirect & dial); endpoint privat yang sah didaftarkan eksplisit via `ARTEX_LLM_PRIVATE_ENDPOINTS`. | SSRF guard bawaan + filter jaringan |
+| 8.7 | **Batasi & awasi fitur berisiko:** recording proxy, traffic capture, integrasi MCP & LLM. Lindungi akun admin (model ARTEX pada dasarnya **single-admin**, bukan RBAC multi-peran) karena pengaturan `base_url`/`proxy` LLM dikendalikan dari sana. **Nonaktifkan transport MCP SSE legacy**, utamakan Streamable HTTP; hubungkan hanya ke server MCP tepercaya; nonaktifkan fitur yang tidak dipakai. Tool persistensi (custom tool/MCP/skill) **sudah memerlukan approval operator** secara default — jangan longgarkan. | Transport MCP http/SSE, approval persistensi |
+| 8.8 | **Lindungi kunci enkripsi secret.** Backup `keys/` (`secret.key`, `jwt.key`) terpisah dari dump DB; untuk deployment tanpa disk persisten set `ARTEX_SECRET_KEY`. | Secrets at rest AES-256-GCM |
+| 8.9 | **Siapkan baseline log & monitoring** sebelum engagement (lihat 8.13). | — |
+
+### 8.3 Respons Pasca-Kompromi (jika instans diduga diakses pihak tak berwenang)
+
+| Langkah | Aksi |
+|---|---|
+| 8.10 | **Rotasi seluruh kredensial yang berpotensi terekspos:** API key LLM, kredensial task, serta **cookie, token sesi, dan header `Authorization` milik aplikasi target** yang pernah diuji/tercapture. Anggap semua secret dalam DB telah bocor. |
+| 8.11 | **Buat ulang CA MITM capture-proxy.** Hapus sertifikat CA lama dari seluruh trust store browser/klien yang pernah mempercayainya, agar CA yang mungkin tercuri tidak lagi bisa dipakai menyadap TLS. |
+| 8.12 | **Audit akun & integritas sistem:** periksa akun admin tak dikenal; periksa perubahan berkas **di luar direktori aplikasi pada host** (konsisten dengan risiko residual symlink root R/W); periksa indikasi akses data **lintas-task** di luar kewenangan. |
+| 8.13 | **Pantau log secara berkala & terfokus:** aktivitas autentikasi (login gagal/429, perubahan password yang mencabut sesi), permintaan keluar (outbound) tak wajar, akses berkas, dan unggahan mencurigakan. |
+| 8.14 | **Tangani insiden** sesuai prosedur instansi: isolasi sistem, cabut kredensial, lakukan IR. **Beri tahu klien/pemilik sistem target** bila data hasil pengujian mereka berpotensi terekspos. Dokumentasikan kronologi untuk audit. |
+
+> Rujukan teknis: `SECURITY.md` (Agent Process Isolation, Outbound Model Listing, Trusted Inputs), `README.md` (Backups, Reverse proxy deployment), `docs/OPS.md` (rotasi kunci).
+
+---
+
+## 9. Checklist Ringkas (Cetak & Centang per Engagement)
 
 **Pra-eksekusi**
 - [ ] Surat Tugas + RoE sah & dalam jendela waktu
 - [ ] Scope in/out terdefinisi & disetujui PIC
 - [ ] IP operator didaftarkan, kanal eskalasi siap
-- [ ] ARTEX ter-deploy, admin dibuat, `keys/` di-backup
+- [ ] ARTEX pada **release line resmi terbaru** (versi dikonfirmasi via `/api/health`)
+- [ ] Inisialisasi admin selesai saat masih host-local; kata sandi kuat (≥12)
+- [ ] ARTEX tidak terekspos internet; di balik VPN/jaringan internal; bind `127.0.0.1`
+- [ ] Hardening Bagian 8 diterapkan (least privilege, egress filter, MFA di proxy, `ARTEX_TRUSTED_PROXIES`)
+- [ ] ARTEX ter-deploy, admin dibuat, `keys/` di-backup terpisah
 - [ ] Untrusted boundary ON; budgets & noise profile diset
 - [ ] Scope & interception rules dikonfigurasi di platform
+- [ ] SSE MCP legacy nonaktif; hanya server MCP tepercaya terhubung
 - [ ] Profil LLM + failover/rotasi teruji di lab
 
 **Eksekusi**
@@ -274,10 +319,11 @@ ARTEX_TARGET_USER_AGENT=REDTEAM-VAPT-<kode-engagement>
 - [ ] Laporan dihasilkan & diklasifikasikan
 - [ ] Artefak dibersihkan, kredensial dirotasi
 - [ ] Backup final & lessons-learned
+- [ ] (Bila instans diduga tersusupi) Bagian 8.10–8.14 dijalankan: rotasi kredensial, regen CA MITM, audit, notifikasi pemilik target
 
 ---
 
-## 9. Troubleshooting Cepat
+## 10. Troubleshooting Cepat
 
 | Gejala | Penyebab Umum | Tindakan |
 |---|---|---|
@@ -292,7 +338,7 @@ ARTEX_TARGET_USER_AGENT=REDTEAM-VAPT-<kode-engagement>
 
 ---
 
-## 10. Lampiran & Referensi
+## 11. Lampiran & Referensi
 
 - `README.md` — Quick start, instalasi, konfigurasi lengkap.
 - `docs/ARCHITECTURE.md` — peta alur eksekusi & trust boundary.
